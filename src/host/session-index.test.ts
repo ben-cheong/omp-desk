@@ -22,7 +22,7 @@ import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { after, describe, it } from "node:test";
 import { recordingLogger, type LoggedLine } from "../shared/logger.ts";
-import { claimPathFor, createOwnerGeneration, acquireClaim, createClaimHolder, readClaim } from "./session-claim.ts";
+import { claimHolderMayBeAlive, claimPathFor, createOwnerGeneration, acquireClaim, createClaimHolder, readClaim } from "./session-claim.ts";
 import type { ClaimHolder } from "./session-claim.ts";
 import {
 	PERSIST_BUSY_ESCALATE_MS,
@@ -984,7 +984,7 @@ describe("restoreAll runs rows together", () => {
 			const line = rows.find(candidate => candidate.message.startsWith(`window timing: restore tab ${tabId} `))?.message;
 			assert.ok(line !== undefined, `a line for ${tabId}`);
 			assert.ok(line.startsWith(`window timing: restore tab ${tabId} attached in `), line);
-			assert.match(line, / · admission \d+ \(session file \d+, workspace directory \d+, identity turn \d+, claim read \d+, claim holder alive \d+, claim holder \d+, claim take \d+\) · reconcile \d+ · attach \d+ \(connect 7, conversation 3\) · persist \d+$/);
+			assert.match(line, / · admission \d+ \(previous host exit \d+, session file \d+, workspace directory \d+, identity turn \d+, claim read \d+, claim holder alive \d+, claim holder \d+, claim take \d+\) · reconcile \d+ · attach \d+ \(connect 7, conversation 3\) · persist \d+$/);
 			assert.ok(!line.includes(files[position] as string), "a log line names no file path");
 		}
 	});
@@ -1236,6 +1236,41 @@ describe("ownership conflicts", () => {
 			assert.equal((await readClaim(claimDir, file))?.ownerGeneration, foreign.ownerGeneration);
 		} finally {
 			await foreign.release();
+		}
+	});
+
+	it("waits for this window's previous extension host to exit after a reload, and for no other window", { skip: process.platform !== "win32" }, async () => {
+		const uri = "file:///d%3A/work/reloaded";
+		setWin32NativeForTest(undefined);
+		void startWin32Native(async () => await installedAddonAsset());
+		const previousHost = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+		try {
+			const holder: ClaimHolder = { ...createClaimHolder(previousHost.pid!), windowUri: uri };
+			const { claimDir, file, handle, store } = await restartedWithRecordedHost("S-RELOADED", holder);
+			assert.equal(await claimHolderMayBeAlive((await readClaim(claimDir, file))!), true, "the previous host still holds the claim");
+			const { launcher, requests, attachRequests } = attachingLauncher({ state: "attached", host: handle });
+			const restoreIn = (windowUri: () => string) =>
+				new SessionIndex({ store, claimStorageDir: claimDir, windowUri }).restoreAll({ reconciler: attachableHost(handle), launcher });
+
+			const elsewhere = await restoreIn(() => "file:///d%3A/work/other");
+			assert.equal(elsewhere.conflicts[0]?.kind, "claim-conflict", "another window is refused while the holder lives");
+
+			// The wait reads the window's URI first, so that read says the restore has reached it; a restore that never waits settles instead.
+			const waiting = Promise.withResolvers<void>();
+			const reloaded = restoreIn(() => {
+				waiting.resolve();
+				return uri;
+			});
+			await Promise.race([waiting.promise, reloaded]);
+			assert.equal(attachRequests.length, 0, "nothing is attached while the previous host lives");
+			previousHost.kill();
+			const report = await reloaded;
+			assert.deepEqual(report.conflicts, []);
+			assert.equal(report.attached.length, 1);
+			assert.equal(requests.length, 0, "the running host is re-adopted, never started twice");
+		} finally {
+			previousHost.kill();
+			setWin32NativeForTest(undefined);
 		}
 	});
 
