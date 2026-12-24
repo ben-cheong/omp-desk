@@ -597,6 +597,13 @@
         "icon": "$(trash)"
       },
       {
+        "command": "ompDesk.clearOldSessions",
+        "enablement": "!ompDesk.catalogPending",
+        "title": "Clear Old Sessions…",
+        "category": "OMP Desk",
+        "icon": "$(trash)"
+      },
+      {
         "command": "ompDesk.stopSessionHost",
         "title": "Stop",
         "category": "OMP Desk",
@@ -1505,6 +1512,11 @@
           "command": "ompDesk.chooseSessionsLayout.terminals",
           "when": "view == ompDesk.sessions && ompDesk.sessionsLayout == terminals",
           "group": "navigation@2"
+        },
+        {
+          "command": "ompDesk.clearOldSessions",
+          "when": "view == ompDesk.sessions && ompDesk.sessionsLayout != terminals",
+          "group": "navigation@3"
         },
         {
           "command": "ompDesk.stopOrphanedProcesses",

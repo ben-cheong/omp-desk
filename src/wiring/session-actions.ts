@@ -20,19 +20,20 @@ import type { EditorSlotRegistry } from "../host/editor-slots.ts";
 import type { SessionHostRuntime, SessionTransitionFacts } from "../host/native-session.ts";
 import type { PtyBrokerClient } from "../host/pty-client.ts";
 import type { NativeStopVerdict } from "../host/rpc-reconcile.ts";
-import { readSessionFileHeader } from "../host/session-files.ts";
+import { readSessionFileActivity, readSessionFileHeader } from "../host/session-files.ts";
 import { claimHolderMayBeAlive } from "../host/session-claim.ts";
 import type { RestoreOutcome, SessionIndex } from "../host/session-index.ts";
 import type { SessionRuntime, TransitionToken } from "../runtime/session-runtime.ts";
 import type { KillSelection } from "../host/session-kill.ts";
 import { confirmedSessionDeletion, deleteManagedSession, inspectSessionDeletion } from "../host/session-lifecycle.ts";
-import type { SessionDeletionOptions, SessionDeletionResult, SessionDeletionSubject } from "../host/session-lifecycle.ts";
+import type { ConfirmedSessionDeletion, SessionDeletionOptions, SessionDeletionResult, SessionDeletionSubject } from "../host/session-lifecycle.ts";
 import type { OwnerReconciler } from "../host/session-availability.ts";
 import { isManagedHost } from "../host/session-model.ts";
 import type { SessionIndexEntry } from "../host/session-model.ts";
 import type { ShellExitWatchStop } from "../host/shell-exit.ts";
 import type { Logger } from "../shared/logger.ts";
 import { PersistFailureReporter } from "../host/persist-report.ts";
+import { relativeAge } from "../shared/relative-age.ts";
 import type { ShellSlotRecord, ShellSlotStore } from "../host/shell-slots.ts";
 import type { WindowRegistry } from "../host/window-registry.ts";
 import { askWindowToStop } from "../host/window-requests.ts";
@@ -53,6 +54,18 @@ import { registerStatsDashboard } from "./stats-wiring.ts";
 const DELETE_TRANSCRIPT_LABEL = "Delete";
 /** The confirmation button for the explicit stop of a row's recorded OMP process. */
 const STOP_RECORDED_HOST_LABEL = "Stop OMP Process";
+/** The two answers of Clear Old Sessions: drop the rows and keep the files, or delete the files too. */
+const CLEAR_FROM_LIST_LABEL = "Remove from List";
+const CLEAR_PERMANENTLY_LABEL = "Delete Permanently";
+/** The days Clear Old Sessions offers before the user types their own. */
+const CLEAR_DEFAULT_DAYS = 30;
+/** How many of the matching sessions the Clear Old Sessions confirmation names. */
+const CLEAR_NAMED_SESSIONS = 5;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/** The row states Clear Old Sessions takes; it stops the ones that run. A row held elsewhere or still changing is not this window's to stop. */
+const CLEARABLE_STATE: Partial<Record<SessionTreeItem["state"], true>> = {
+	stopped: true, running: true, working: true, background: true, question: true, unread: true, waiting: true,
+};
 /** What the log says asked for a stop: the surface, so an explicit stop is attributable to who pressed it and where. */
 const STOP_ORIGIN_TEXT: Readonly<Record<StopOrigin, string>> = {
 	"sessions-row": "Stop on the Sessions row",
@@ -202,6 +215,7 @@ export interface SessionCatalogPort {
 export interface SessionDialogs {
 	showWarningMessage(message: string, options: vscode.MessageOptions, ...items: string[]): Thenable<string | undefined>;
 	showQuickPick<T extends vscode.QuickPickItem>(items: readonly T[], options: vscode.QuickPickOptions): Thenable<T | undefined>;
+	showInputBox(options: vscode.InputBoxOptions): Thenable<string | undefined>;
 }
 
 /** The log and the notifications. Notifications carry the extension's own prefix. */
@@ -230,6 +244,19 @@ interface CapturedSessionStop {
 	readonly token: TransitionToken;
 	readonly target: number;
 	readonly facts: SessionTransitionFacts | null;
+}
+
+/** One session Clear Old Sessions asked the user about, with the file identity frozen before the question. */
+interface OldSession {
+	readonly tabId: string;
+	readonly sessionFile: string;
+	readonly sessionId: string;
+	readonly profile: string | null;
+	readonly title: string;
+	/** Its last conversation entry (ISO). */
+	readonly lastAt: string;
+	/** The row showed a running session, which is stopped before it is cleared. */
+	readonly running: boolean;
 }
 
 /** What the extension calls into the session actions. */
@@ -267,6 +294,8 @@ export interface SessionActions {
 	kill(context: vscode.ExtensionContext, index: SessionIndex, argument: unknown): Promise<void>;
 	/** Delete one OMP session's native transcript, after an explicit confirmation. */
 	delete(index: SessionIndex, argument: unknown): Promise<void>;
+	/** `ompDesk.clearOldSessions`: ask for a number of days, then stop and remove or delete the sessions idle for longer. */
+	clearOld(index: SessionIndex): Promise<void>;
 	/** Confirm and carry out one session deletion, whichever surface asked for it. `true` when the transcript was removed. */
 	confirmAndDelete(index: SessionIndex, subject: SessionDeletionSubject): Promise<boolean>;
 	/** Re-read the launcher from the folders it shows, the index and this window. */
@@ -281,6 +310,22 @@ export interface SessionActions {
 
 function messageOf(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
+}
+
+/** The whole number of days typed, or `null` when it is not one of at least 1. */
+function parseDays(text: string): number | null {
+	const days = /^\d+$/.test(text.trim()) ? Number(text) : 0;
+	return days >= 1 ? days : null;
+}
+
+function countOf(count: number, noun: string): string {
+	return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+
+/** The file's last conversation entry when it is older than `cutoff`; `null` when it is newer, absent or unreadable. */
+async function lastActivityBefore(file: string, cutoff: number): Promise<string | null> {
+	const at = (await readSessionFileActivity(file))?.lastConversationAt ?? null;
+	return at !== null && Date.parse(at) < cutoff ? at : null;
 }
 
 export function registerSessionActions<Tab extends SessionTab>(deps: SessionActionsDeps<Tab>): SessionActions {
@@ -753,22 +798,26 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 		await deps.reconnectHostControl(tabId, index.get(tabId)?.ownership?.ownerGeneration ?? "");
 	}
 
-	/** Stop the positively verified target after its caller's one confirmation. */
+	/** Stop the positively verified target after its caller's one confirmation, and warn when that did not go as asked. */
 	async function stopVerifiedOwnedWriter(context: vscode.ExtensionContext, index: SessionIndex, tabId: string, pid: number, captured?: CapturedSessionStop): Promise<boolean> {
+		const { stopped, detail } = await stopOwnedWriter(index, tabId, pid, captured);
+		if (detail !== null) deps.warn(detail);
+		return stopped;
+	}
+
+	/** The stop itself, without a notice: `detail` is what the user should know, also of a writer that ended although its stop was not confirmed. */
+	async function stopOwnedWriter(index: SessionIndex, tabId: string, pid: number, captured?: CapturedSessionStop): Promise<{ readonly stopped: boolean; readonly detail: string | null }> {
 		const runtime = deps.sessionRuntime();
 		deps.stoppingTabs().add(tabId);
 		deps.refreshLauncher();
 		try {
 			const held = runtime.snapshot(tabId);
 			if (held === null) {
-				if (captured !== undefined) {
-					deps.warn("The running session changed while confirmation was pending; nothing was stopped. Try again.");
-					return false;
-				}
+				if (captured !== undefined) return { stopped: false, detail: "The running session changed while confirmation was pending; nothing was stopped. Try again." };
 				const entry = index.get(tabId);
-				if (entry === null) return true;
+				if (entry === null) return { stopped: true, detail: null };
 				const provenance = runtime.brokerProvenance(tabId);
-				if (provenance.kind !== "slot" || entry.host === null) return await runtime.verifiedWriterPid(tabId) === null;
+				if (provenance.kind !== "slot" || entry.host === null) return { stopped: await runtime.verifiedWriterPid(tabId) === null, detail: null };
 				const outcome = await runtime.stopRecorded({
 					conversation: tabId,
 					slot: provenance.slot,
@@ -776,16 +825,10 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 					expect: { attemptStartedAt: entry.host.startedAt, pid: entry.host.pid },
 					expectedWriter: { pid },
 				});
-				if (outcome.kind === "writer-gone") return true;
-				if (outcome.kind === "writer-changed") {
-					deps.warn("The running OMP target changed; nothing was stopped.");
-					return false;
-				}
-				if (!outcome.result.stopped) {
-					deps.warn(outcome.result.detail);
-					return await runtime.verifiedWriterPid(tabId) === null;
-				}
-				return true;
+				if (outcome.kind === "writer-gone") return { stopped: true, detail: null };
+				if (outcome.kind === "writer-changed") return { stopped: false, detail: "The running OMP target changed; nothing was stopped." };
+				if (!outcome.result.stopped) return { stopped: await runtime.verifiedWriterPid(tabId) === null, detail: outcome.result.detail };
+				return { stopped: true, detail: null };
 			}
 			// Without a fence the caller held, this stop raises its own for its duration.
 			const token = captured?.token ?? runtime.beginTransition({ conversation: tabId, target: held.attachment });
@@ -795,11 +838,10 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 					...(captured === undefined ? {} : { expected: captured.facts }),
 					scope: "session", recordIntentFirst: true, expectedWriter: { pid },
 				});
-				if (result.status === "stopped" || result.status === "writer-gone") return true;
-				deps.warn(result.status === "unconfirmed" ? result.detail
+				if (result.status === "stopped" || result.status === "writer-gone") return { stopped: true, detail: null };
+				return { stopped: false, detail: result.status === "unconfirmed" ? result.detail
 					: result.status === "writer-changed" ? "The running OMP target changed; nothing was stopped."
-					: "The running session changed while confirmation was pending; nothing was stopped. Try again.");
-				return false;
+					: "The running session changed while confirmation was pending; nothing was stopped. Try again." };
 			} finally {
 				if (captured === undefined) runtime.endTransition(token, "none");
 			}
@@ -884,16 +926,41 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 		}
 	}
 
+	function deletionOptions(index: SessionIndex): SessionDeletionOptions {
+		return {
+			index,
+			reconciler: deps.reconciler(),
+			windowHostRunning: (id: string) => deps.facts(id).running,
+		};
+	}
+
+	/**
+	 * Run one confirmed deletion and drop what this window kept for the conversation.
+	 *
+	 * The transaction takes the file's own lifecycle itself; for an index row this
+	 * window also holds the tab's gate across the deletion and the state cleanup that
+	 * follows, so a restore or promotion queued behind it cannot republish a runtime
+	 * this cleanup would then erase.
+	 */
+	async function runConfirmedDeletion(index: SessionIndex, confirmed: ConfirmedSessionDeletion, options: SessionDeletionOptions): Promise<SessionDeletionResult> {
+		const { tabId } = confirmed;
+		if (tabId === undefined) return await deleteManagedSession(confirmed, options);
+		return await index.lifecycle.run(tabId, async lease => {
+			const result = await deleteManagedSession(confirmed, options, lease);
+			if (result.deleted) {
+				forgetConversationState(tabId);
+				deps.forgetTurnActivity(index, tabId);
+			}
+			return result;
+		});
+	}
+
 	async function deleteSessionAfterFence(
 		index: SessionIndex,
 		subject: SessionDeletionSubject,
 		captured?: CapturedSessionStop,
 	): Promise<boolean> {
-		const options: SessionDeletionOptions = {
-			index,
-			reconciler: deps.reconciler(),
-			windowHostRunning: (id: string) => deps.facts(id).running,
-		};
+		const options = deletionOptions(index);
 		const tabId = typeof subject === "string" && index.get(subject) !== null ? subject : null;
 		const writerPid = tabId === null ? null : await deps.withSessionReadDeadline(deps.sessionRuntime().verifiedWriterPid(tabId), 5_000);
 		let inspection = await deps.withSessionReadDeadline(inspectSessionDeletion(subject, writerPid === null ? options : {
@@ -946,21 +1013,7 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 		}
 		let result: SessionDeletionResult;
 		try {
-			// The transaction takes the file's own lifecycle itself; for an index row this
-			// window also holds the tab's gate across the deletion and the state cleanup that
-			// follows, so a restore or promotion queued behind it cannot republish a runtime
-			// this cleanup would then erase.
-			result =
-				confirmed.tabId === undefined
-					? await deleteManagedSession(confirmed, options)
-					: await index.lifecycle.run(confirmed.tabId, async lease => {
-							const held = await deleteManagedSession(confirmed, options, lease);
-							if (held.deleted) {
-								forgetConversationState(confirmed.tabId as string);
-								deps.forgetTurnActivity(index, confirmed.tabId as string);
-							}
-							return held;
-						});
+			result = await runConfirmedDeletion(index, confirmed, options);
 		} catch (error) {
 			deps.log.error(`session deletion failed: ${messageOf(error)}`);
 			deps.error(`This session was not deleted: ${messageOf(error)}`);
@@ -1002,6 +1055,120 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 		await confirmAndDeleteSession(index, tabId);
 	}
 
+	/** The sessions of these rows whose last conversation entry is older than `cutoff`, oldest first. */
+	async function collectOldSessions(index: SessionIndex, rows: readonly SessionTreeItem[], cutoff: number): Promise<OldSession[]> {
+		const found = await Promise.all(rows.map(async (row): Promise<OldSession | null> => {
+			const entry = index.get(row.tabId);
+			if (entry === null || entry.sessionFile === null) return null;
+			const lastAt = await lastActivityBefore(entry.sessionFile, cutoff);
+			const header = lastAt === null ? null : await readSessionFileHeader(entry.sessionFile);
+			if (lastAt === null || header === null) return null;
+			return {
+				tabId: row.tabId, sessionFile: entry.sessionFile, sessionId: header.sessionId, profile: entry.scope.profile ?? null,
+				title: row.headline, lastAt, running: row.state !== "stopped",
+			};
+		}));
+		return found.filter(session => session !== null).sort((left, right) => Date.parse(left.lastAt) - Date.parse(right.lastAt));
+	}
+
+	/**
+	 * Clear one session the user confirmed, stopping its process first when this window can prove one runs.
+	 *
+	 * Its age is read again right before the stop: the dialog and the sessions before it take time, and one that was used
+	 * meanwhile is not old. It is not read after the stop, because aborting a turn can itself append a message. A process that
+	 * cannot be stopped gracefully keeps its session: nothing is forced. The index or the deletion transaction re-checks ownership.
+	 */
+	async function clearOldSession(index: SessionIndex, session: OldSession, cutoff: number, permanently: boolean): Promise<{ readonly cleared: boolean; readonly problem: string | null }> {
+		const { tabId, sessionFile, sessionId, profile } = session;
+		const runtime = deps.sessionRuntime();
+		const context = deps.context();
+		if (context !== undefined && runtime.snapshot(tabId) === null && index.get(tabId)?.host?.transport === "native") await reattachNativeForLifecycle(context, index, tabId);
+		const pid = await deps.withSessionReadDeadline(runtime.verifiedWriterPid(tabId), 5_000);
+		if (runtime.snapshot(tabId)?.transitioning === true) return { cleared: false, problem: "It is already changing or stopping." };
+		if (index.get(tabId)?.sessionFile !== sessionFile) return { cleared: false, problem: "Its row is gone or shows another session now." };
+		if (await lastActivityBefore(sessionFile, cutoff) === null) return { cleared: false, problem: "It has newer activity, or its file cannot be read." };
+		if (pid !== null) {
+			deps.log.info(`clear old sessions: stopping ${tabId} (pid ${pid}), asked by ${windowRequester(index)}`);
+			const { stopped, detail } = await stopOwnedWriter(index, tabId, pid);
+			if (!stopped) return { cleared: false, problem: detail ?? "Its running process could not be stopped." };
+		}
+		if (!permanently) {
+			const result = await index.remove(tabId, deps.reconciler());
+			if (result.removed) forgetConversationState(tabId);
+			return { cleared: result.removed, problem: result.removed ? null : result.detail };
+		}
+		const result = await runConfirmedDeletion(index, { tabId, sessionFile, sessionId, profile }, deletionOptions(index));
+		if (!result.deleted) return { cleared: false, problem: result.detail };
+		deps.log.info(`deleted session files ${result.removedPaths.join(", ")}`);
+		return { cleared: true, problem: result.failures.length === 0 ? null : result.failures.join(" ") };
+	}
+
+	/**
+	 * `ompDesk.clearOldSessions`: clear the sessions with no conversation in the last N days, running ones included.
+	 *
+	 * One confirmation covers every matching session, says how many of them run, and chooses between Forget (the files stay,
+	 * Resume Session finds them) and Delete (the same exact-file transaction as a row's Delete, once per session). A session
+	 * that cannot be cleared is kept and the rest go on.
+	 */
+	async function clearOldSessions(index: SessionIndex): Promise<void> {
+		const typed = await deps.showInputBox({
+			title: "Clear Old Sessions",
+			prompt: "Clear sessions with no activity for more than this many days, running ones included. You confirm before anything is cleared.",
+			value: String(CLEAR_DEFAULT_DAYS),
+			validateInput: text => parseDays(text) === null ? "Enter a whole number of days, 1 or more." : undefined,
+		});
+		const days = typed === undefined ? null : parseDays(typed);
+		if (days === null) return;
+		const now = Date.now();
+		const cutoff = now - days * DAY_MS;
+		const rows = (deps.launcherProvider()?.listedSessions() ?? []).map(({ item }) => item);
+		const sessions = await collectOldSessions(index, rows.filter(row => CLEARABLE_STATE[row.state] === true), cutoff);
+		// What is left out although it may be old is said, so a row that stays is no surprise.
+		const elsewhere = (await collectOldSessions(index, rows.filter(row => row.state === "otherWindow" || row.state === "externalOmp"), cutoff)).length;
+		const checking = rows.filter(row => row.state === "checking").length;
+		const leftOut = (elsewhere === 0 ? "" : ` ${countOf(elsewhere, "old session")} open in another window or OMP process ${elsewhere === 1 ? "is" : "are"} not included.`) +
+			(checking === 0 ? "" : ` ${countOf(checking, "session")} still being checked ${checking === 1 ? "is" : "are"} not included.`);
+		if (sessions.length === 0) {
+			deps.info(`No session that can be cleared here has been inactive for more than ${countOf(days, "day")}.${leftOut}`);
+			return;
+		}
+		const named = sessions.slice(0, CLEAR_NAMED_SESSIONS).map(session => `• ${session.title} (${relativeAge(session.lastAt, now)}${session.running ? ", running" : ""})`);
+		if (sessions.length > named.length) named.push(`…and ${sessions.length - named.length} more`);
+		const running = sessions.filter(session => session.running).length;
+		const stops = running === 0 ? "" : `${countOf(running, "session")} still running will be stopped first, and work in progress is aborted.\n\n`;
+		const picked = await deps.showWarningMessage(
+			`Clear ${countOf(sessions.length, "session")} inactive for more than ${countOf(days, "day")}?`,
+			{
+				modal: true,
+				detail: `${named.join("\n")}\n\n${stops}${CLEAR_FROM_LIST_LABEL} keeps the history files, and Resume Session can bring them back. ` +
+					`${CLEAR_PERMANENTLY_LABEL} removes the history files and their artifacts and cannot be undone. Open tabs of these sessions close.${leftOut}`,
+			},
+			CLEAR_FROM_LIST_LABEL, CLEAR_PERMANENTLY_LABEL,
+		);
+		if (picked !== CLEAR_FROM_LIST_LABEL && picked !== CLEAR_PERMANENTLY_LABEL) return;
+		const permanently = picked === CLEAR_PERMANENTLY_LABEL;
+		deps.log.info(`clear old sessions: "${picked}" confirmed for ${countOf(sessions.length, "session")} (${running} running) inactive for more than ${countOf(days, "day")}: ${sessions.map(session => session.sessionFile).join(", ")}`);
+		let cleared = 0;
+		let problems = 0;
+		for (const session of sessions) {
+			let problem: string | null;
+			try {
+				const outcome = await pendingAction(session.tabId, permanently ? "delete" : "forget", "working", () => clearOldSession(index, session, cutoff, permanently));
+				if (outcome.cleared) cleared++;
+				problem = outcome.problem;
+			} catch (error) {
+				problem = messageOf(error);
+			}
+			if (problem === null) continue;
+			problems++;
+			deps.log.warn(`clear old sessions: ${session.sessionFile}: ${problem}`);
+		}
+		deps.refreshLauncher();
+		const done = permanently ? "Deleted" : "Removed from the list:";
+		if (problems === 0) deps.info(`${done} ${countOf(cleared, "session")}.`);
+		else deps.warn(`${done} ${cleared} of ${countOf(sessions.length, "session")}. ${countOf(problems, "session")} could not be cleared completely; the OMP Desk log says why.`);
+	}
+
 	/** Re-read the launcher from the folders it shows, the index and this window. */
 	function refreshSessions(index: SessionIndex): void {
 		// An explicit Refresh is the user's own answer to a launcher they believe is stale, so
@@ -1037,6 +1204,7 @@ export function registerSessionActions<Tab extends SessionTab>(deps: SessionActi
 		stopHost: stopSessionHost,
 		kill: killSession,
 		delete: deleteSession,
+		clearOld: clearOldSessions,
 		confirmAndDelete: confirmAndDeleteSession,
 		refresh: refreshSessions,
 		setupProcesses: setupSessionProcesses,

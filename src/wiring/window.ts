@@ -1296,6 +1296,7 @@ export function createWindow(deps: WindowDeps) {
       registerDeskCommand("ompDesk.moveSessionHere.palette", (argument: unknown) => moveSessionHere(context, index, argument)),
       registerDeskCommand("ompDesk.forgetSession", (argument: unknown) => s.sessionActions.forget(index, argument)),
       registerDeskCommand("ompDesk.deleteSession", (argument: unknown) => s.sessionActions.delete(index, argument)),
+      registerDeskCommand("ompDesk.clearOldSessions", () => s.sessionActions.clearOld(index)),
       registerDeskCommand("ompDesk.stopSessionHost", (argument: unknown) =>
         s.sessionActions.stopHost(context, index, argument),
       ),
@@ -1562,6 +1563,7 @@ export function createWindow(deps: WindowDeps) {
       adoptCatalogChanges: (index, folders, options) => windowState().catalogAdoption.adopt(index, folders, options),
       showWarningMessage: (message, options, ...items) => vscode.window.showWarningMessage(message, options, ...items),
       showQuickPick: (items, options) => vscode.window.showQuickPick(items, options),
+      showInputBox: options => vscode.window.showInputBox(options),
       log,
       info: showInfo,
       warn: showWarning,
