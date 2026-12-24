@@ -72,6 +72,19 @@ A background process on Bun keeps the `bun.exe` it started from, so after `bun u
 - **Open Terminal in Folder** starts a plain shell editor in that folder.
 - **Copy Diagnostics** in the context menu copies paths and process details for bug reports.
 
+### Clear old sessions
+
+The **Clear Old Sessions…** button (trash icon) in the view's title bar, also in the Command Palette, clears sessions you have not used for a while:
+
+1. Type a number of days (30 is filled in).
+2. The confirmation says how many sessions match, how many of them are still running, and names the oldest ones. Choose **Remove from List** to drop the rows and keep the history files, so a folder's **Resume Session** can bring them back, or **Delete Permanently** to remove the history files and their artifacts. Deleting cannot be undone. Running sessions are stopped first, with no further question, and open tabs of the cleared sessions close.
+
+- The age is the **Last activity** a row's tooltip shows: the last message in the session file, not the last time you opened it.
+- Sessions that are running, waiting for your answer or unread are cleared too when they are old enough. One whose process cannot be stopped is kept, and the OMP Desk log says why.
+- A session open in another window or another OMP process is kept, and the confirmation says how many old ones there are. A session with no messages or an unreadable file is kept too.
+- A session that is used while the confirmation is open is kept.
+- The button is not shown in the Terminals layout, which lists no sessions.
+
 ## Background processes and the Terminals layout
 
 **Background processes** are part of **Sessions**: a running session shows `Process: running` in its tooltip, and terminals and processes that no listed session stands for are in a **Terminals** group at the end of the list.

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Chat: a session gets a short title by itself, as in OMP's terminal.** A session started in Chat kept its first message as its name in the Sessions list and on its tab, because OMP generates titles only in its own terminal. OMP Desk now asks OMP for a title when a reply ends and the session has no name yet; this includes older unnamed sessions you continue in Chat. OMP uses its own title model for it, which costs one or two small model calls per session. A conversation that says too little for a title (a greeting) is asked again after a later reply, three times at most. A name you gave is never replaced.
+- **Sessions: Clear Old Sessions… clears the sessions you have not used for a number of days.** The new trash button in the title bar of the Sessions view (and the Command Palette) asks for the days, 30 by default, then says how many sessions had no activity for longer, how many of those are still running, and names the oldest. **Remove from List** drops the rows and keeps the history files, so Resume Session still finds them; **Delete Permanently** removes the files too. Running sessions are stopped first, without another question. Sessions open in another window or another OMP process are never cleared.
 
 ### Fixed
 

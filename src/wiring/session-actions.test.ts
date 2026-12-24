@@ -9,7 +9,7 @@
  * `vscode-test-stub.ts`, so this file must run under `node --test`.
  */
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import module from "node:module";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -270,6 +270,7 @@ async function world(index: unknown = null, overrides: Partial<SessionActionsDep
 			return state.answer === "first" ? items[0] : undefined;
 		},
 		showQuickPick: (async (items: { label: string }[]) => state.picked?.(items)) as never,
+		showInputBox: async () => undefined,
 		log: recordingLogger(lines),
 		info: message => { infos.push(message); },
 		warn: message => { warnings.push(message); },
@@ -995,6 +996,109 @@ describe("deleting a session", () => {
 		} finally {
 			await f.index.closeSession(TAB, { confirmedStopped: true });
 		}
+	});
+});
+
+describe("clearing old sessions", () => {
+	const OLD = "2020-01-01T00:00:00.000Z";
+	const message = (timestamp: string) => `${JSON.stringify({ type: "message", id: "m1", parentId: null, timestamp, message: { role: "user", content: "hi" } })}\n`;
+	const row = (tabId: string, state: string, unread = false) => Object.assign(sessionRow(tabId, state), { unread });
+	const provider = (rows: readonly unknown[]) => ({ listedSessions: () => rows.map(item => ({ item, folder: "proj" })) });
+
+	it("takes the sessions idle for longer than the days typed, live and unread ones too, but none open elsewhere, and Remove from List keeps their files", async () => {
+		const root = await mkdtemp(path.join(temp, "clear-old-"));
+		const cases = [
+			{ row: row("tab:old", "stopped"), at: OLD },
+			{ row: row("tab:recent", "stopped"), at: new Date().toISOString() },
+			{ row: row("tab:unread", "stopped", true), at: OLD },
+			{ row: row("tab:live", "waiting"), at: OLD },
+			{ row: row("tab:elsewhere", "otherWindow"), at: OLD },
+		];
+		const entries: Partial<SessionIndexEntry>[] = [];
+		for (const [position, { row: item, at }] of cases.entries()) {
+			const sessionFile = path.join(root, `${position}.jsonl`);
+			await writeFile(sessionFile, `${JSON.stringify({ type: "session", version: 3, id: `s${position}`, cwd: root, timestamp: OLD })}\n${message(at)}`);
+			entries.push({ tabId: item.tabId, sessionFile, scope: { profile: null, sessionDir: null } });
+		}
+		const removed: string[] = [];
+		const index = fakeIndex(entries, { remove: async (tabId: string) => { removed.push(tabId); return { removed: true, detail: "" }; } });
+		const w = await world(index, { showInputBox: async () => "30" });
+		w.state.provider = provider(cases.map(candidate => candidate.row));
+		await w.actions.clearOld(index);
+		assert.deepEqual(w.dialogs.map(dialog => [dialog.modal, dialog.items]), [[true, ["Remove from List", "Delete Permanently"]]]);
+		assert.deepEqual(removed, ["tab:old", "tab:unread", "tab:live"]);
+		assert.match(w.dialogs[0]!.detail!, /1 session still running will be stopped first/);
+		assert.match(w.dialogs[0]!.detail!, /1 old session open in another window or OMP process is not included/);
+		assert.ok(await readFile(entries[0]!.sessionFile!, "utf8"), "the history file stays on disk");
+		assert.deepEqual([w.warnings, w.errors], [[], []]);
+	});
+
+	it("deletes the file and the row for Delete Permanently, and nothing when the days or the confirmation are dismissed", async () => {
+		const f = await legacyFixture("clear-delete", false, true);
+		await appendFile(f.file!, message(OLD));
+		f.state.provider = provider([row(TAB, "stopped")]);
+		await f.actions.clearOld(f.index);
+		assert.deepEqual(f.dialogs, [], "no days, no question");
+		f.deps.showInputBox = async () => "30";
+		f.state.answer = undefined;
+		await f.actions.clearOld(f.index);
+		assert.equal(f.dialogs.length, 1);
+		assert.ok(f.index.get(TAB));
+		f.deps.showWarningMessage = async (_message, _options, ...items) => items[1];
+		await f.actions.clearOld(f.index);
+		assert.equal(f.index.get(TAB), null);
+		await assert.rejects(readFile(f.file!), { code: "ENOENT" });
+		assert.deepEqual([f.warnings, f.errors], [[], []]);
+	});
+
+	it("keeps a session that was used while the confirmation was open, and says one was not cleared", async () => {
+		const f = await legacyFixture("clear-used", false, true);
+		await appendFile(f.file!, message(OLD));
+		f.state.provider = provider([row(TAB, "stopped")]);
+		f.deps.showInputBox = async () => "30";
+		f.deps.showWarningMessage = async (_message, _options, ...items) => {
+			await appendFile(f.file!, message(new Date().toISOString()));
+			return items[1];
+		};
+		await f.actions.clearOld(f.index);
+		assert.ok(f.index.get(TAB));
+		assert.ok(await readFile(f.file!, "utf8"));
+		assert.equal(f.warnings.length, 1);
+	});
+
+	it("stops a running session after the one confirmation, then removes its row or deletes its file", async () => {
+		for (const button of [0, 1]) {
+			const f = await legacyFixture(`clear-live-${button}`, true, true);
+			await appendFile(f.file!, message(OLD));
+			f.state.provider = provider([row(TAB, "running")]);
+			f.deps.showInputBox = async () => "30";
+			let asked = 0;
+			f.deps.showWarningMessage = async (_message, _options, ...items) => {
+				asked++;
+				assert.deepEqual(f.operations, [], "nothing is stopped before the answer");
+				return items[button];
+			};
+			await f.actions.clearOld(f.index);
+			assert.equal(asked, 1);
+			assert.deepEqual(f.operations, ["stop legacy child and shutdown broker"]);
+			assert.equal(f.index.get(TAB), null);
+			if (button === 0) assert.ok(await readFile(f.file!, "utf8"), "Remove from List keeps the file");
+			else await assert.rejects(readFile(f.file!), { code: "ENOENT" });
+			assert.deepEqual([f.warnings, f.errors], [[], []]);
+		}
+	});
+
+	it("keeps the row and the file of a running session it could not stop, with one notice for the whole run", async () => {
+		const f = await legacyFixture("clear-unstoppable", true, true);
+		await appendFile(f.file!, message(OLD));
+		f.state.provider = provider([row(TAB, "running")]);
+		f.state.stopPort = { stopRecordedHost: async () => ({ kind: "unknown", detail: "The broker did not answer." }) };
+		f.deps.showInputBox = async () => "30";
+		f.deps.showWarningMessage = async (_message, _options, ...items) => items[1];
+		await f.actions.clearOld(f.index);
+		assert.ok(f.index.get(TAB));
+		assert.ok(await readFile(f.file!, "utf8"));
+		assert.equal(f.warnings.length, 1);
 	});
 });
 
