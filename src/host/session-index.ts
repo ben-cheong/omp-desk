@@ -15,6 +15,7 @@
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { stat } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { synchronousLocalPaths } from "../wire/private-storage.ts";
 import * as path from "node:path";
 import type { Logger } from "../shared/logger.ts";
@@ -90,6 +91,13 @@ import { windowUriIdentity } from "./window-requests.ts";
 
 /** Contention for the catalog lock this long is not another window's write: a lock nobody releases. */
 export const PERSIST_BUSY_ESCALATE_MS = 120_000;
+
+/**
+ * How long after its start a window waits for its own previous extension host to exit. Reload Window starts the new host
+ * while the old one is still shutting down (4 s measured), and until it exits its claims read as a live rival's.
+ */
+const PREVIOUS_HOST_EXIT_MS = 15_000;
+const PREVIOUS_HOST_POLL_MS = 100;
 
 /**
  * Memento key holding the shared index record.
@@ -778,6 +786,8 @@ export class SessionIndex {
 	readonly #windowUri: () => string | null;
 	/** The holder with its start time, once that has been read; the same lease either way. */
 	readonly #claimHolderReady: Promise<ClaimHolder>;
+	/** When this extension host's index was built, on the monotonic clock (see {@link #awaitPreviousHostExit}). */
+	readonly #startedAt = performance.now();
 	/**
 	 * One tab's lifecycle operations, serialized — promotion, restore/attach,
 	 * close and removal all mutate the same per-tab facts after awaiting, and each
@@ -1879,6 +1889,7 @@ export class SessionIndex {
 			trace?.turn.release();
 			return await this.#reportStoppedEntry(entry, options.reconciler, trace);
 		}
+		await this.#admit(trace, "previous host exit", () => this.#awaitPreviousHostExit(entry, options.signal));
 		// A row that is still fileless when it is admitted may only be reattached to
 		// the host this index recorded; starting one stays an explicit action. A row
 		// that gained its session file before admission — a promotion that reached
@@ -3668,6 +3679,25 @@ export class SessionIndex {
 			return { ok: true, claim: await readClaim(this.#claimStorageDir, identity) };
 		} catch (error) {
 			return { ok: true, claim: null };
+		}
+	}
+
+	/**
+	 * Wait while the row's claim is held by a live extension host of this same window, which after Reload Window is the
+	 * one being replaced. Only the start of this window waits; a holder that outlives the bound, or that names another
+	 * window, is judged by the ordinary claim rules. Nothing is taken or released here.
+	 */
+	async #awaitPreviousHostExit(entry: MutableEntry, signal?: AbortSignal): Promise<void> {
+		const identity = entry.sessionFile ?? entry.ownership?.draftIdentity ?? null;
+		const uri = this.#windowUri();
+		const home = uri === null ? null : windowUriIdentity(uri);
+		if (identity === null || home === null) return;
+		while (signal?.aborted !== true && performance.now() - this.#startedAt < PREVIOUS_HOST_EXIT_MS) {
+			const observed = await this.#readClaim(identity);
+			const claim = observed.ok ? observed.claim : null;
+			if (claim === null || claim.holderId === this.#claimHolder.id || claim.windowUri == null) return;
+			if (windowUriIdentity(claim.windowUri) !== home || !(await claimHolderMayBeAlive(claim))) return;
+			await delay(PREVIOUS_HOST_POLL_MS);
 		}
 	}
 
