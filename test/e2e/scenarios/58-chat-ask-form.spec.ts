@@ -123,7 +123,8 @@ test("the model's ask form is answered in the composer, OMP takes the data, and 
 		await desk.send(chat, "still here");
 		await expect(chat.getByText("Mock reply to: still here")).toBeVisible({ timeout: 120_000 });
 		// The cancelled ask produced no follow-up completion: the only request of that turn is the one that made the call (history holds the first turn's result, so only the last role tells).
+		// OMP's title requests quote the conversation too; they offer no tools, a turn's request does.
 		const later = (await requests(state.mockUrl)).slice(first);
-		expect(later.filter(request => request.lastUserText.includes("once more")).map(request => request.lastRole)).toEqual(["user"]);
+		expect(later.filter(request => request.toolNames.length > 0 && request.lastUserText.includes("once more")).map(request => request.lastRole)).toEqual(["user"]);
 	});
 });

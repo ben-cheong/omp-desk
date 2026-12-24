@@ -5,8 +5,9 @@
  * A request is answered from the script whose `prompt` the last user message contains. The step is the number of assistant
  * messages that follow that user message (every completion adds exactly one), so a turn with tool calls walks through its steps
  * one tool round at a time. A step is a reply text, tool calls, or both (the text first). Requests that match no script get
- * `Done.`. OMP also asks the session's own model for a title in a side turn whose last user message is a `<title-request>`; it is answered
- * with `<title/>` (no title), because the screenshots name their sessions through the Sessions view's Rename.
+ * `Done.`. OMP also asks the session's own model for a title, in a side turn whose last user message is a `<title-request>` or, for the
+ * `/rename` Desk sends, one that holds the conversation as `<chat>`; it is answered with `<title/>` (no title), because the screenshots
+ * name their sessions through the Sessions view's Rename.
  *
  * The `task` tool is described to the model in two shapes depending on OMP's settings (a single task, or a batch with a shared
  * `context`); a script names the task once (`{ name, task }`) and the server fills in what the advertised schema asks for.
@@ -81,7 +82,7 @@ async function respond(request: IncomingMessage, response: ServerResponse, scrip
 	const model = body.model ?? "mock-model";
 	const lastUserIndex = messages.findLastIndex(message => message.role === "user");
 	const userText = textOf(messages[lastUserIndex]?.content);
-	const isTitleRequest = userText.startsWith("<title-request>");
+	const isTitleRequest = userText.startsWith("<title-request>") || userText.startsWith("<chat>");
 	const script = scripts.find(candidate => userText.includes(candidate.prompt));
 
 	let text = "Done.";

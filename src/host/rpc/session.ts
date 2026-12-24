@@ -635,6 +635,12 @@ const FRAME_FAILURE_RESYNC_GAP_MS = 2_000;
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,120}$/;
 /** The line OMP's builtin `/fresh` prints (formatFreshSessionResult, OMP 18.8.5 to 18.13.3). */
 const FRESH_REPORT = /^Fresh provider session started \(\d+ provider states? pruned\)\.$/;
+/** What OMP's builtin `/rename` prints when it ends (OMP 19.2.1); a title request that was cancelled or overtaken prints nothing. */
+const TITLE_REPORT = /^(?:Session renamed to .*\.|Could not generate a session title\. .*|Session name not changed \(.*\)\.|Rename failed: .*)$/s;
+/** Title requests one session makes at most: OMP declines a conversation that says too little, and a later turn may say more. */
+const MAX_TITLE_REQUESTS = 3;
+/** A title request without a report for this long is taken as ended (OMP drops one silently when its session id changes). */
+const TITLE_WAIT_MS = 60_000;
 const MAX_REMEMBERED_REQUESTS = 256;
 const MAX_LEDGER = 64;
 /** How long a Stop that may take its message back waits for OMP to settle and report the prompt's result. */
@@ -863,6 +869,9 @@ export class RpcSession {
 	#contextRequest: ContextRequest | null = null;
 	/** Prompts, steers and follow-ups written and not yet acknowledged. */
 	#userInputInFlight = 0;
+	/** When the automatic title request that has not reported yet was sent; its report is not a transcript row. */
+	#titleRequestedAt: number | null = null;
+	#titleRequests = 0;
 	#unsubscribe: (() => void) | null = null;
 	#startPromise: Promise<void> | null = null;
 	#paint: Promise<void> = Promise.resolve();
@@ -1184,6 +1193,8 @@ export class RpcSession {
 	#sendPrompt(request: PromptRequest, streamingBehavior: "steer" | "followUp"): Promise<SendOutcome> {
 		this.cancelDeferredClear();
 		this.#slashArmed = request.text.trimStart().startsWith("/");
+		// A typed `/rename` overtakes the automatic title request, which then reports nothing: the next report is the user's.
+		if (/^\s*\/rename\b/i.test(request.text)) this.#titleRequestedAt = null;
 		const kind = anchorKind(request.text, this.#model.commands);
 		this.#remember({ requestId: request.requestId, text: request.text, sentAt: this.#timers.now(), unconfirmed: false, images: request.images ?? [], verbatim: kind === "plain" || kind === "skill", anchor: this.#newAnchor(request) });
 		return this.#sendUser(request.requestId, {
@@ -2118,6 +2129,31 @@ export class RpcSession {
 	}
 
 	/**
+	 * Have OMP name a session that has no name, through its bare `/rename`: OMP's own automatic titles are off in RPC mode.
+	 * Called when a turn has settled. OMP acknowledges at once and generates in the background; the name arrives as a
+	 * `session_info_update`. Nothing is sent by a window without input, or while anything else holds the session.
+	 */
+	async #requestTitle(): Promise<void> {
+		const model = this.#model;
+		if (this.#disposed || this.#ended || !this.#channel.inputOwned || this.#controlRefusal() !== null || !model.settled || model.asyncPaused) return;
+		if ((model.state?.sessionName ?? model.header?.title ?? "").trim().length > 0 || this.#titleRequests >= MAX_TITLE_REQUESTS) return;
+		const now = this.#timers.now();
+		if (this.#titleRequestedAt !== null && now - this.#titleRequestedAt < TITLE_WAIT_MS) return;
+		// Only OMP's own builtin: anything else of that name would reach the model or do something else.
+		if (!model.commands.some(command => command.name === "rename" && command.source === "builtin")) return;
+		this.#titleRequests += 1;
+		this.#titleRequestedAt = now;
+		const ack = await this.#sendInternal({ type: "prompt", message: "/rename" });
+		if (ack.status === "refused") this.#titleRequestedAt = null;
+		else if (ack.status === "accepted" && !(isRecord(ack.response.data) && ack.response.data.agentInvoked === false)) {
+			// An input hook rewrote the command and it started a turn: asking again after that turn would repeat it.
+			this.#titleRequests = MAX_TITLE_REQUESTS;
+			this.#titleRequestedAt = null;
+			this.#options.log?.warn("OMP did not run /rename as a command; this session is not titled automatically.");
+		}
+	}
+
+	/**
 	 * Spend of the whole session, as OMP's status line counts it: every entry of the session file, compacted history
 	 * included. `get_session_stats` only confirms the binding; its `cost` covers just the window after the latest
 	 * compaction and answers only for a session without a file.
@@ -2997,6 +3033,11 @@ export class RpcSession {
 		// a window that attaches replays the line from the broker's ring before its Chat is live, with nothing left to say it was a
 		// clear's: either way it is not a row. A `/fresh` typed in a live Chat still shows it.
 		if (frame.type === "command_output" && ((phase?.kind === "fresh" && navigation?.errorPath === CLEAR_ERROR_PATH) || (typeof frame.text === "string" && FRESH_REPORT.test(frame.text) && !this.#live))) return;
+		// The report of the automatic title request is not a row. A window that attaches replays it with nothing left to say whose it was.
+		if (frame.type === "command_output" && (this.#titleRequestedAt !== null || !this.#live) && typeof frame.text === "string" && TITLE_REPORT.test(frame.text)) {
+			this.#titleRequestedAt = null;
+			return;
+		}
 		// An explicit `/context` request reads the report from the frame; the frame still renders as the notice it is.
 		// OMP's output carries no request id: this is the first report observed while the request waits, not a proven answer to it.
 		const pending = this.#contextRequest;
@@ -3129,6 +3170,8 @@ export class RpcSession {
 		if (pending !== undefined) {
 			this.#pendingCommands.delete(id);
 			this.#timers.clearTimeout(pending.timer);
+			// OMP cancels a title being generated when it stops a turn, and reports nothing: a later turn may ask again.
+			if (frame.success && (pending.command.type === "abort" || pending.command.type === "abort_and_restore_queue")) this.#titleRequestedAt = null;
 			// Apply authority at dispatch, before resolving the promise or processing a later stdout line.
 			if (pending.command.type === "get_state" && frame.success) {
 				const state = parseStateData(frame.data);
@@ -3630,6 +3673,7 @@ export class RpcSession {
 		if (this.#needFull) this.#cursor = null;
 		if (this.#reconcileRunning) this.#reconcileAgain = true;
 		else await this.#runReconcile();
+		void this.#requestTitle();
 	}
 
 	/** A state-producing builtin need not emit a todo tool frame (slash edit, eval or auto-clear). */

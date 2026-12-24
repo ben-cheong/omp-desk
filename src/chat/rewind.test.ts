@@ -220,13 +220,14 @@ describe("branch points", () => {
 		assert.deepEqual(points.map(point => [point.entryId, point.branches.map(branch => branch.tipId)]), [["a1", ["a2"]], ["a3", ["u5", "u4"]]]);
 	});
 
-	it("compares the leaf past OMP's usage record only, by native type when Desk parsed it as unknown", () => {
+	it("compares the leaf past OMP's usage and title records only, by native type when Desk parsed them as unknown", () => {
 		const usage = { type: "model_usage", id: "mu", parentId: "a1" };
 		const branch: object[] = [user("u1", null, "one"), reply("a1", "u1", "ok"), usage];
 		assert.equal(leafReaches(branch, "a1"), true);
 		assert.equal(leafReaches(branch, "mu"), true);
 		assert.equal(leafReaches(branch, "u1"), false, "a conversation entry after the expected leaf is a real change");
 		assert.equal(leafReaches([...branch.slice(0, 2), { type: "unknown", nativeType: "model_usage", id: "mu", parentId: "a1" }], "a1"), true);
+		assert.equal(leafReaches([...branch, { type: "title_change", id: "t", parentId: "mu", title: "Named" }], "a1"), true, "a title generated after the page read the leaf");
 		assert.equal(leafReaches([...branch.slice(0, 2), marker("m", "a1", {})], "a1"), false, "a navigation is a change");
 		assert.equal(leafReaches([], null), true);
 		assert.equal(leafReaches([usage], null), true, "a root that is only bookkeeping");

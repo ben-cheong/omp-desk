@@ -81,8 +81,9 @@ test("Fork Session, Branch… and Clear Context… act on a live session from it
 	const tree = await desk.sessionsTree(page);
 	let chat = await desk.newChatSession(page, "alpha-desk");
 
-	// 1. The original's history: one prompt and its reply.
-	const firstPrompt = `origin ${marker}`;
+	// 1. The original's history: one prompt and its reply. The `[title:]` marker lets OMP name the session at once: an unnamed one is
+	// asked for a title again after later turns, and OMP's record of that call would land in the file while its bytes are compared.
+	const firstPrompt = `origin ${marker} [title:${marker}]`;
 	await ask(desk, chat, firstPrompt);
 	await expect.poll(() => sessionFiles(state, marker).length, { message: "OMP wrote the original's session file", timeout: 30_000 }).toBe(1);
 	await expect.poll(() => recordedSessions(state, marker)[0]?.childPid ?? null, { message: "Desk records the original's OMP process" }).not.toBeNull();

@@ -68,6 +68,12 @@ describe("mock model server tool markers", () => {
 		assert.equal(server.requests.at(-2)!.toolResultText, "", "a request without a tool result records none");
 	});
 
+	it("answers a request without tools that carries [title:<text>] with that title, and a turn that carries it as usual", async () => {
+		const asked = [{ role: "user", content: "<chat>\n<user>\nexplain it [title:Quote parsing]\n</user>\n</chat>" }];
+		assert.equal((await complete(server, asked, [])).text, "<title>Quote parsing</title>");
+		assert.match((await complete(server, asked, ["read"])).text, /^Mock reply to: /);
+	});
+
 	it("answers [agent:<name>] with a task call in the shape the offered schema asks for, and the subagent's own requests with blocking bash steps, then a closing text", async () => {
 		const single = toolCallOf("spawn [agent:Prober]", [{ function: { name: "task", parameters: { properties: { task: {}, solutionSpace: {} } } } }]);
 		assert.equal(single?.name, "task");
