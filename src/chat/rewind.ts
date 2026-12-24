@@ -320,10 +320,11 @@ export function undoOffer(entries: readonly ChatEntry[], leafId: string | null):
 }
 
 /**
- * Bookkeeping OMP appends after a turn without changing the conversation (`model_usage` once a reply settled). It
- * can land after the leaf a page or the host last read, so the compare-and-swap looks past it.
+ * Bookkeeping OMP appends after a turn without changing the conversation (`model_usage` once a reply settled,
+ * `title_change` when the session is named). It can land after the leaf a page or the host last read, so the
+ * compare-and-swap looks past it.
  */
-const LEAF_TRANSPARENT: Record<string, true> = { model_usage: true };
+const LEAF_TRANSPARENT: Record<string, true> = { model_usage: true, title_change: true };
 
 /**
  * Whether the leaf of `branch` (root first, ending at the leaf) is `expectedLeafId`, or only {@link LEAF_TRANSPARENT}

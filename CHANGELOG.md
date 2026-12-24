@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Chat: a session gets a short title by itself, as in OMP's terminal.** A session started in Chat kept its first message as its name in the Sessions list and on its tab, because OMP generates titles only in its own terminal. OMP Desk now asks OMP for a title when a reply ends and the session has no name yet; this includes older unnamed sessions you continue in Chat. OMP uses its own title model for it, which costs one or two small model calls per session. A conversation that says too little for a title (a greeting) is asked again after a later reply, three times at most. A name you gave is never replaced.
+
 ### Fixed
 
 - **An agent's tab no longer throws you back to the newest rows while you read earlier ones.** An agent's tab keeps the last 200 rows it read and drops the oldest as new ones arrive. A reader who had scrolled up held the top row of the tab's window, and once the agent had written enough rows for the page to drop that row, the tab took it for a different conversation and opened on its newest rows again: the line you were reading left the page and a note said your position had changed. A held top row that the page has dropped now moves to the oldest row still loaded, so the rows you are reading stay where they are while the agent works, new rows do not move them, and the tab still follows the tail when you are at the bottom.

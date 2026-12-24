@@ -13,6 +13,8 @@
  *     carries `[subagent-work]`; the subagent works in `SUBAGENT_STEPS` blocking `bash` calls of `SUBAGENT_STEP_MS` each and then
  *     answers `Probe finished.`, so it stays running long enough to watch its HUD row and its tab; the parent's follow-ups answer `Tool result received.`
  *   - `[slow]` : the text is streamed in small chunks with a delay, so a turn stays running for a while
+ *   - `[title:<text>]` anywhere in it: OMP's title request (it offers no tools) is answered `<title><text></title>`. Without the
+ *     marker the title request gets the ordinary reply, which OMP does not accept as a title, so a session stays untitled.
  *   - anything else: `Mock reply to: <text>`, followed by ` [image bytes: <n>,…]` when the last user message carries images.
  *
  * `GET /__requests` returns the recorded request summaries as JSON; `DELETE /__requests` clears them.
@@ -149,9 +151,10 @@ async function respond(request: IncomingMessage, response: ServerResponse, reque
 
 	// A turn that already carries a tool result is the follow-up completion; the user's marker is still in its history. A subagent goes on calling.
 	const call = marker !== null && (last?.role === "user" || subagent) && toolNames.includes(marker.name) ? marker : null;
+	const title = toolNames.length === 0 ? /\[title:([^\]]+)\]/.exec(userText) : null;
 	const images = imageSizesOf(lastUser?.content);
 	const imageNote = images.length === 0 ? "" : ` [image bytes: ${images.join(",")}]`;
-	const reply = call !== null ? "" : subagent ? "Probe finished." : hasToolResult && marker !== null ? "Tool result received." : `Mock reply to: ${userText.replace(/\s+/g, " ").trim().slice(0, 200)}${imageNote}`;
+	const reply = call !== null ? "" : title !== null ? `<title>${title[1]}</title>` : subagent ? "Probe finished." : hasToolResult && marker !== null ? "Tool result received." : `Mock reply to: ${userText.replace(/\s+/g, " ").trim().slice(0, 200)}${imageNote}`;
 	requests.push({ model, stream: body.stream === true, toolNames, lastRole: last?.role ?? "", lastUserText: userText.slice(0, 200), fullUserText: userText.slice(0, FULL_USER_TEXT_LIMIT), messageCount: messages.length, hasToolResult, imageBytes: images, reply: call !== null ? `<tool call ${call.name} ${call.target}>` : reply });
 
 	const id = `chatcmpl-mock-${requests.length}`;
